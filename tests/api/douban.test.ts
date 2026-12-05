@@ -15,7 +15,9 @@ describe("douban api helpers", () => {
         await fetchDoubanObject("movie", "1292052");
 
         expect(mocked).toHaveBeenCalledWith(
-            "https://frodo.douban.com/api/v2/movie/1292052"
+            "https://frodo.douban.com/api/v2/movie/1292052",
+            undefined,
+            undefined
         );
     });
 

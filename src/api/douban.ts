@@ -1,8 +1,16 @@
 import { dbRequest } from "../utils";
 import { ObjectTypes, ObjectStatus } from "../types";
 
-export const fetchDoubanObject = async <T>(type: ObjectTypes, id: T) => {
-    return await dbRequest(`https://frodo.douban.com/api/v2/${type}/${id}`);
+export const fetchDoubanObject = async <T>(
+    type: ObjectTypes,
+    id: T,
+    signal?: AbortSignal
+) => {
+    return dbRequest(
+        `https://frodo.douban.com/api/v2/${type}/${id}`,
+        undefined,
+        signal
+    );
 };
 
 export const fetchDoubanObjects = async <T>(

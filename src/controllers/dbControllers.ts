@@ -1,8 +1,8 @@
 import { Context } from "hono";
 import { fetchDoubanObject, fetchDoubanObjects } from "../api";
+import { fetchDoubanPoster, readPoster } from "../api/poster";
 import { DoubanObject } from "../models";
 import { ObjectStatus, ObjectTypes, Bindings } from "../types";
-import { dbRequest } from "../utils";
 
 type WorkerContext = Context<{ Bindings: Bindings }>;
 
@@ -36,9 +36,6 @@ type DoubanObjectResponse = {
         value: string;
     };
     url: string;
-    pic: {
-        large: string;
-    };
 };
 
 const SELECT_OBJECTS_BY_TYPE_STATUS =
@@ -48,7 +45,7 @@ const INSERT_OBJECT =
 const SELECT_OBJECT_BY_SUBJECT_AND_TYPE =
     "SELECT * FROM douban_objects WHERE subject_id = ? AND type = ?";
 const UPDATE_OBJECT_POSTER =
-    "UPDATE douban_objects SET poster = ? WHERE subject_id = ? AND type = ?";
+    "UPDATE douban_objects SET poster = ? WHERE subject_id = ? AND type = ? AND poster IS NOT ?";
 const SELECT_OBJECT_BY_TYPE_AND_SUBJECT =
     "SELECT * FROM douban_objects WHERE type = ? AND subject_id = ?";
 const INSERT_OBJECT_WITHOUT_STATUS =
@@ -64,24 +61,20 @@ const toPageSize = (value: number | string): number => {
     return Number.isNaN(parsed) ? 0 : parsed;
 };
 
-const toListPosterUrl = (
-    c: WorkerContext,
-    type: ObjectTypes,
-    object: DoubanObject
-): string => {
-    return object.poster
-        ? `${c.env.R2DOMAIN}/${type}/${object.subject_id}.jpg`
-        : `${c.env.WOKRERDOMAIN}/${type}/${object.subject_id}.jpg`;
-};
+const posterPath = (type: ObjectTypes, id: string) => `${type}/${id}.jpg`;
+// Only validated R2 objects are eligible for direct links from the API.
+const cachedPosterKey = (type: ObjectTypes, id: string) =>
+    `posters/v2/${posterPath(type, id)}`;
 
 const toObjectPosterUrl = (
     c: WorkerContext,
     type: ObjectTypes,
     object: DoubanObject
 ): string => {
-    return object.poster
-        ? `${c.env.R2DOMAIN}/${object.poster}`
-        : `${c.env.WOKRERDOMAIN}/${type}/${object.subject_id}.jpg`;
+    const key = cachedPosterKey(type, object.subject_id);
+    return object.poster === key
+        ? `${c.env.R2DOMAIN}/${key}`
+        : `${c.env.WOKRERDOMAIN}/${posterPath(type, object.subject_id)}`;
 };
 
 const shouldSkipSubject = (title: string): boolean => {
@@ -105,7 +98,7 @@ export const getObjects = async (c: WorkerContext) => {
     const results = Array.isArray(objects.results)
         ? objects.results.map((object) => ({
               ...object,
-              poster: toListPosterUrl(c, type, object),
+              poster: toObjectPosterUrl(c, type, object),
           }))
         : [];
 
@@ -168,58 +161,76 @@ export const initDB = async (c: WorkerContext) => {
     return c.text("Synced");
 };
 
+const markPosterCached = async (
+    c: WorkerContext,
+    type: ObjectTypes,
+    id: string,
+    key: string
+) => {
+    try {
+        await c.env.DB.prepare(UPDATE_OBJECT_POSTER).bind(key, id, type, key).run();
+    } catch (error) {
+        console.error("Failed to update poster in D1", { key, error });
+    }
+};
+
 export const fetchDBPoster = async (c: WorkerContext) => {
     const type = (c.req.param("type") as ObjectTypes) || "movie";
-    console.log(c.req.query("type"));
+    const id = c.req.param("id").replace(/\.jpg$/, "");
+    const noStore = { "cache-control": "no-store" };
+    if (!id) return c.text("ID not found", 404, noStore);
 
-    const id = c.req.param("id").replace(".jpg", "");
-    if (!id) {
-        return c.text("ID not found");
-    }
-
-    const key = `${type}/${id}.jpg`;
-    const object = await c.env.DOUBAN_BUCKET.get(key);
-
-    if (object === null || object.size < 50) {
-        const detailResponse = await fetchDoubanObject(type, id);
-        const data = (await detailResponse.json()) as DoubanObjectResponse;
-        console.log(data);
-
-        const res = await dbRequest(data.pic.large);
-        if (res.status === 522) {
-            return c.text("Error 522");
+    const key = cachedPosterKey(type, id);
+    const bucket = c.env.DOUBAN_BUCKET;
+    try {
+        const cached = await bucket.get(key);
+        if (cached) {
+            await markPosterCached(c, type, id, key);
+            const headers = new Headers();
+            cached.writeHttpMetadata(headers);
+            headers.set("etag", cached.httpEtag);
+            return new Response(cached.body, { headers });
         }
 
-        const dbobject = await c.env.DB.prepare(SELECT_OBJECT_BY_SUBJECT_AND_TYPE)
+        const dbObject = await c.env.DB.prepare(SELECT_OBJECT_BY_SUBJECT_AND_TYPE)
             .bind(id, type)
             .first<DoubanObject>();
+        if (!dbObject) return c.text("Not found", 404, noStore);
 
-        if (dbobject === null) {
-            return c.text("Not found");
+        let poster = null;
+        try {
+            const legacy = await bucket.get(posterPath(type, id));
+            poster = await readPoster(legacy?.body ?? null);
+        } catch (error) {
+            console.warn("Failed to read legacy poster from R2", { key, error });
         }
+        if (!poster) {
+            try {
+                poster = await fetchDoubanPoster(type, id);
+            } catch (error) {
+                console.error("Failed to download Douban poster", { type, id, error });
+                return c.text("Poster download failed", 502, noStore);
+            }
+        }
+        if (!poster) return c.text("Poster not found", 404, noStore);
 
-        await c.env.DB.prepare(UPDATE_OBJECT_POSTER).bind(key, id, type).run();
-
-        const buffer = await res.arrayBuffer();
-        await c.env.DOUBAN_BUCKET.put(key, buffer);
-
-        const storedObject = (await c.env.DOUBAN_BUCKET.get(key)) as R2ObjectBody;
-        const headers = new Headers();
-        storedObject.writeHttpMetadata(headers);
-        headers.set("etag", storedObject.httpEtag);
-
-        return new Response(storedObject.body, {
-            headers,
-        });
+        const { buffer, contentType } = poster;
+        const headers = new Headers({ "content-type": contentType });
+        try {
+            const stored = await bucket.put(key, buffer, {
+                httpMetadata: { contentType },
+            });
+            headers.set("etag", stored.httpEtag);
+            await markPosterCached(c, type, id, key);
+        } catch (error) {
+            console.error("Failed to write poster to R2", { key, error });
+            headers.set("cache-control", "no-store");
+        }
+        return new Response(buffer, { headers });
+    } catch (error) {
+        console.error("Failed to access poster cache", { key, error });
+        return c.text("Poster cache unavailable", 503, noStore);
     }
-
-    const headers = new Headers();
-    object.writeHttpMetadata(headers);
-    headers.set("etag", object.httpEtag);
-
-    return new Response(object.body, {
-        headers,
-    });
 };
 
 export const fetchDBObject = async (c: WorkerContext) => {
@@ -254,9 +265,6 @@ export const fetchDBObject = async (c: WorkerContext) => {
         if (object === null) {
             return c.text("Not found");
         }
-
-        object.poster = `${c.env.WOKRERDOMAIN}/${type}/${id}.jpg`;
-        return c.json(object);
     }
 
     object.poster = toObjectPosterUrl(c, type, object);

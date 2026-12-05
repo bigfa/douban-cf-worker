@@ -5,8 +5,9 @@ vi.mock("../../src/api", () => ({
     fetchDoubanObjects: vi.fn(),
 }));
 
-vi.mock("../../src/utils", () => ({
-    dbRequest: vi.fn(),
+vi.mock("../../src/api/poster", async (importOriginal) => ({
+    ...(await importOriginal<typeof import("../../src/api/poster")>()),
+    fetchDoubanPoster: vi.fn(),
 }));
 
 import {
@@ -16,7 +17,7 @@ import {
     initDB,
 } from "../../src/controllers/dbControllers";
 import { fetchDoubanObject, fetchDoubanObjects } from "../../src/api";
-import { dbRequest } from "../../src/utils";
+import { fetchDoubanPoster } from "../../src/api/poster";
 
 type StatementMock = {
     bind: ReturnType<typeof vi.fn>;
@@ -36,17 +37,32 @@ const createStatement = (): StatementMock => {
     return statement;
 };
 
+const jpeg = Uint8Array.from(
+    atob(
+        "/9j/4AAQSkZJRgABAgAAAQABAAD//gAPTGF2YzYzLjEuMTAyAP/bAEMACAQEBAQEBQUF" +
+            "BQUFBgYGBgYGBgYGBgYGBgcHBwgICAcHBwYGBwcICAgICQkJCAgICAkJCgoKDAwLCw4ODhER" +
+            "FP/EAEsAAQEAAAAAAAAAAAAAAAAAAAAIAQEAAAAAAAAAAAAAAAAAAAAAEAEAAAAAAAA" +
+            "AAAAAAAAAAAAAEQEAAAAAAAAAAAAAAAAAAAAA/8AAEQgAAgACAwEiAAIRAAMRAP/a" +
+            "AAwDAQACEQMRAD8An8AH/9k="
+    ),
+    (character) => character.charCodeAt(0)
+);
+
 const createR2Object = (
-    body = "image-body",
-    size = 128,
-    etag = "etag-value"
+    buffer: ArrayBuffer,
+    httpEtag: string,
+    contentType?: string
 ): R2ObjectBody =>
     ({
-        body: new Response(body).body,
-        size,
-        httpEtag: etag,
+        body: new Response(buffer).body,
+        arrayBuffer: async () => buffer,
+        size: buffer.byteLength,
+        httpEtag,
+        httpMetadata: contentType ? { contentType } : undefined,
         writeHttpMetadata: (headers: Headers) => {
-            headers.set("content-type", "image/jpeg");
+            if (contentType) {
+                headers.set("content-type", contentType);
+            }
         },
     } as unknown as R2ObjectBody);
 
@@ -112,7 +128,7 @@ describe("dbControllers.getObjects", () => {
                     douban_score: "9",
                     link: "l1",
                     type: "movie",
-                    poster: "movie/1.jpg",
+                    poster: "posters/v2/movie/1.jpg",
                     pubdate: "",
                     year: "",
                     status: "done",
@@ -125,7 +141,7 @@ describe("dbControllers.getObjects", () => {
                     douban_score: "8",
                     link: "l2",
                     type: "movie",
-                    poster: "",
+                    poster: "movie/2.jpg",
                     pubdate: "",
                     year: "",
                     status: "done",
@@ -145,7 +161,7 @@ describe("dbControllers.getObjects", () => {
             results: [
                 expect.objectContaining({
                     subject_id: "1",
-                    poster: "https://r2.example.com/movie/1.jpg",
+                    poster: "https://r2.example.com/posters/v2/movie/1.jpg",
                 }),
                 expect.objectContaining({
                     subject_id: "2",
@@ -246,7 +262,14 @@ describe("dbControllers.initDB", () => {
 });
 
 describe("dbControllers.fetchDBObject", () => {
-    it("returns DB object and worker poster URL when poster is empty", async () => {
+    it.each([
+        ["", "https://worker.example.com/movie/300.jpg"],
+        ["movie/300.jpg", "https://worker.example.com/movie/300.jpg"],
+        [
+            "posters/v2/movie/300.jpg",
+            "https://r2.example.com/posters/v2/movie/300.jpg",
+        ],
+    ])("maps the stored poster key %j to %s", async (poster, expectedUrl) => {
         const selectStmt = createStatement();
         selectStmt.first.mockResolvedValue({
             subject_id: "300",
@@ -256,7 +279,7 @@ describe("dbControllers.fetchDBObject", () => {
             douban_score: "8",
             link: "link",
             type: "movie",
-            poster: "",
+            poster,
             pubdate: "",
             year: "",
             status: "done",
@@ -273,7 +296,7 @@ describe("dbControllers.fetchDBObject", () => {
         const response = await fetchDBObject(c);
         const payload = (await response.json()) as { poster: string };
 
-        expect(payload.poster).toBe("https://worker.example.com/movie/300.jpg");
+        expect(payload.poster).toBe(expectedUrl);
         expect(fetchDoubanObject).not.toHaveBeenCalled();
     });
 
@@ -338,99 +361,177 @@ describe("dbControllers.fetchDBObject", () => {
 });
 
 describe("dbControllers.fetchDBPoster", () => {
-    it("returns cached poster when object exists in R2", async () => {
-        const cachedObject = createR2Object("cached-image", 120, "cached-etag");
-        const c = createContext({
-            params: {
-                type: "movie",
-                id: "777.jpg",
-            },
-        });
-        c.env.DOUBAN_BUCKET.get.mockResolvedValue(cachedObject);
+    const legacyKey = "music/888.jpg";
+    const posterKey = `posters/v2/${legacyKey}`;
+    const image = { buffer: jpeg.buffer, contentType: "image/jpeg" };
 
-        const response = await fetchDBPoster(c);
-        const body = await response.text();
-
-        expect(c.env.DOUBAN_BUCKET.get).toHaveBeenCalledWith("movie/777.jpg");
-        expect(response.headers.get("etag")).toBe("cached-etag");
-        expect(body).toBe("cached-image");
-    });
-
-    it("downloads poster, updates DB and caches when R2 misses", async () => {
-        const storedObject = createR2Object("stored-image", 128, "stored-etag");
+    const setupPosterRequest = () => {
         const c = createContext({
             params: {
                 type: "music",
                 id: "888.jpg",
             },
         });
-        c.env.DOUBAN_BUCKET.get
-            .mockResolvedValueOnce(null)
-            .mockResolvedValueOnce(storedObject);
-        c.env.DOUBAN_BUCKET.put.mockResolvedValue(undefined);
-
-        vi.mocked(fetchDoubanObject).mockResolvedValue(
-            new Response(
-                JSON.stringify({
-                    pic: {
-                        large: "https://img.example.com/888.jpg",
-                    },
-                })
-            )
-        );
-
-        const imageResponse = new Response("image-binary", { status: 200 });
-        vi.mocked(dbRequest).mockResolvedValue(imageResponse);
-
         const selectStmt = createStatement();
-        selectStmt.first.mockResolvedValue({
-            subject_id: "888",
-        });
-
+        selectStmt.first.mockResolvedValue({ subject_id: "888" });
         const updateStmt = createStatement();
-        updateStmt.run.mockResolvedValue({});
+        updateStmt.run.mockResolvedValue({ success: true });
+        c.env.DB.prepare.mockImplementation((sql: string) =>
+            sql.startsWith("SELECT") ? selectStmt : updateStmt
+        );
+        c.env.DOUBAN_BUCKET.get.mockResolvedValue(null);
+        c.env.DOUBAN_BUCKET.put.mockResolvedValue({ httpEtag: '"stored-etag"' });
+        vi.mocked(fetchDoubanPoster).mockResolvedValue(image);
+        return { c, selectStmt, updateStmt };
+    };
 
-        c.env.DB.prepare
-            .mockReturnValueOnce(selectStmt)
-            .mockReturnValueOnce(updateStmt);
+    it("serves a versioned R2 cover and repairs its database pointer", async () => {
+        const { c, updateStmt } = setupPosterRequest();
+        c.env.DOUBAN_BUCKET.get.mockResolvedValueOnce(
+            createR2Object(jpeg.buffer, '"cached-etag"', "image/jpeg")
+        );
 
         const response = await fetchDBPoster(c);
 
-        expect(dbRequest).toHaveBeenCalledWith("https://img.example.com/888.jpg");
-        expect(updateStmt.bind).toHaveBeenCalledWith(
-            "music/888.jpg",
-            "888",
-            "music"
+        expect(c.env.DOUBAN_BUCKET.get).toHaveBeenCalledExactlyOnceWith(
+            posterKey
         );
-        expect(c.env.DOUBAN_BUCKET.put).toHaveBeenCalledTimes(1);
-        expect(response.headers.get("etag")).toBe("stored-etag");
-        expect(await response.text()).toBe("stored-image");
+        expect(fetchDoubanPoster).not.toHaveBeenCalled();
+        expect(updateStmt.bind).toHaveBeenCalledWith(
+            posterKey,
+            "888",
+            "music",
+            posterKey
+        );
+        expect(response.headers.get("etag")).toBe('"cached-etag"');
+        expect(response.headers.get("content-type")).toBe("image/jpeg");
+        expect(await response.arrayBuffer()).toEqual(jpeg.buffer);
     });
 
-    it("returns Error 522 when poster download fails with 522", async () => {
-        const c = createContext({
-            params: {
-                type: "game",
-                id: "999.jpg",
-            },
+    it("writes a downloaded cover and its metadata before publishing the R2 URL", async () => {
+        const { c, updateStmt } = setupPosterRequest();
+        c.env.DOUBAN_BUCKET.put.mockImplementation(async () => {
+            expect(updateStmt.run).not.toHaveBeenCalled();
+            return { httpEtag: '"stored-etag"' };
         });
-        c.env.DOUBAN_BUCKET.get.mockResolvedValue(null);
-
-        vi.mocked(fetchDoubanObject).mockResolvedValue(
-            new Response(
-                JSON.stringify({
-                    pic: {
-                        large: "https://img.example.com/999.jpg",
-                    },
-                })
-            )
-        );
-
-        vi.mocked(dbRequest).mockResolvedValue(new Response("", { status: 522 }));
 
         const response = await fetchDBPoster(c);
 
-        expect(await response.text()).toBe("Error 522");
+        expect(fetchDoubanPoster).toHaveBeenCalledWith("music", "888");
+        expect(c.env.DOUBAN_BUCKET.put).toHaveBeenCalledExactlyOnceWith(
+            posterKey,
+            jpeg.buffer,
+            { httpMetadata: { contentType: "image/jpeg" } }
+        );
+        expect(updateStmt.bind).toHaveBeenCalledWith(
+            posterKey,
+            "888",
+            "music",
+            posterKey
+        );
+        expect(c.env.DOUBAN_BUCKET.get.mock.calls).toEqual([
+            [posterKey],
+            [legacyKey],
+        ]);
+        expect(response.headers.get("etag")).toBe('"stored-etag"');
+        expect(response.headers.get("content-type")).toBe("image/jpeg");
+        expect(await response.arrayBuffer()).toEqual(jpeg.buffer);
+    });
+
+    it("migrates a valid legacy cover with no R2 content type", async () => {
+        const { c, updateStmt } = setupPosterRequest();
+        c.env.DOUBAN_BUCKET.get
+            .mockResolvedValueOnce(null)
+            .mockResolvedValueOnce(createR2Object(jpeg.buffer, '"legacy-etag"'));
+
+        const response = await fetchDBPoster(c);
+
+        expect(fetchDoubanPoster).not.toHaveBeenCalled();
+        expect(c.env.DOUBAN_BUCKET.put).toHaveBeenCalledExactlyOnceWith(
+            posterKey,
+            jpeg.buffer,
+            { httpMetadata: { contentType: "image/jpeg" } }
+        );
+        expect(updateStmt.run).toHaveBeenCalledOnce();
+        expect(await response.arrayBuffer()).toEqual(jpeg.buffer);
+    });
+
+    it("downloads a replacement for an HTML error saved under the legacy key", async () => {
+        const { c } = setupPosterRequest();
+        const html = await new Response(
+            `<html>${"Upstream error ".repeat(8)}</html>`
+        ).arrayBuffer();
+        c.env.DOUBAN_BUCKET.get
+            .mockResolvedValueOnce(null)
+            .mockResolvedValueOnce(createR2Object(html, '"bad-etag"'));
+
+        const response = await fetchDBPoster(c);
+
+        expect(fetchDoubanPoster).toHaveBeenCalledExactlyOnceWith(
+            "music",
+            "888"
+        );
+        expect(c.env.DOUBAN_BUCKET.put).toHaveBeenCalledExactlyOnceWith(
+            posterKey,
+            jpeg.buffer,
+            { httpMetadata: { contentType: "image/jpeg" } }
+        );
+        expect(await response.arrayBuffer()).toEqual(jpeg.buffer);
+    });
+
+    it("serves the cover without publishing an R2 URL when the R2 write fails", async () => {
+        const { c, updateStmt } = setupPosterRequest();
+        c.env.DOUBAN_BUCKET.put.mockRejectedValueOnce(
+            new Error("R2 unavailable")
+        );
+
+        const response = await fetchDBPoster(c);
+
+        expect(updateStmt.run).not.toHaveBeenCalled();
+        expect(response.status).toBe(200);
+        expect(response.headers.get("content-type")).toBe("image/jpeg");
+        expect(await response.arrayBuffer()).toEqual(jpeg.buffer);
+    });
+
+    it("serves a stored cover when D1 fails and repairs the pointer on the next request", async () => {
+        const { c, updateStmt } = setupPosterRequest();
+        updateStmt.run.mockRejectedValueOnce(new Error("D1 unavailable"));
+
+        const firstResponse = await fetchDBPoster(c);
+        c.env.DOUBAN_BUCKET.get.mockResolvedValueOnce(
+            createR2Object(jpeg.buffer, '"stored-etag"', "image/jpeg")
+        );
+        const secondResponse = await fetchDBPoster(c);
+
+        expect(await firstResponse.arrayBuffer()).toEqual(jpeg.buffer);
+        expect(await secondResponse.arrayBuffer()).toEqual(jpeg.buffer);
+        expect(updateStmt.run).toHaveBeenCalledTimes(2);
+        expect(fetchDoubanPoster).toHaveBeenCalledOnce();
+        expect(c.env.DOUBAN_BUCKET.put).toHaveBeenCalledOnce();
+    });
+
+    it("returns 502 without caching when the upstream request fails", async () => {
+        const { c, updateStmt } = setupPosterRequest();
+        vi.mocked(fetchDoubanPoster).mockRejectedValueOnce(
+            new Error("Upstream unavailable")
+        );
+
+        const response = await fetchDBPoster(c);
+
+        expect(response.status).toBe(502);
+        expect(c.env.DOUBAN_BUCKET.put).not.toHaveBeenCalled();
+        expect(updateStmt.run).not.toHaveBeenCalled();
+    });
+
+    it("returns 404 without downloading a cover for a missing database entry", async () => {
+        const { c, selectStmt } = setupPosterRequest();
+        selectStmt.first.mockResolvedValueOnce(null);
+
+        const response = await fetchDBPoster(c);
+
+        expect(response.status).toBe(404);
+        expect(fetchDoubanPoster).not.toHaveBeenCalled();
+        expect(c.env.DOUBAN_BUCKET.put).not.toHaveBeenCalled();
     });
 
     it("returns ID not found when jpg id becomes empty", async () => {
@@ -442,6 +543,7 @@ describe("dbControllers.fetchDBPoster", () => {
         });
 
         const response = await fetchDBPoster(c);
+        expect(response.status).toBe(404);
         expect(await response.text()).toBe("ID not found");
     });
 });

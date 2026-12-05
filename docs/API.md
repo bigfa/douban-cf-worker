@@ -52,7 +52,7 @@ curl -H "Authorization: Bearer richiscool" \
     {
       "subject_id": "1292052",
       "name": "肖申克的救赎",
-      "poster": "https://db.wpista.com/movie/1292052.jpg",
+      "poster": "https://db.wpista.com/posters/v2/movie/1292052.jpg",
       "card_subtitle": "1994 / 美国 / 剧情 犯罪",
       "create_time": "2024-01-01 12:00:00",
       "douban_score": "9.7",
@@ -68,8 +68,8 @@ curl -H "Authorization: Bearer richiscool" \
 
 说明：
 
-- 当条目已缓存封面时，`poster` 指向 `R2DOMAIN/type/subject_id.jpg`
-- 未缓存时，`poster` 指向 `WOKRERDOMAIN/type/subject_id.jpg`
+- 当条目的封面已校验并写入 R2 时，`poster` 指向 `R2DOMAIN/posters/v2/type/subject_id.jpg`。
+- 未缓存或仍使用旧缓存时，`poster` 指向 `WOKRERDOMAIN/type/subject_id.jpg`。访问该地址时，Worker 会校验旧缓存，有效图片直接复用，损坏或缺失的图片会重新下载。
 
 ### 示例
 
@@ -106,8 +106,7 @@ curl "https://your-worker.example.com/list?type=movie&status=done&paged=1"
 说明：
 
 - 若数据库不存在该条目，会先请求豆瓣详情并入库，再返回对象。
-- 若对象 `poster` 为空，返回 `WOKRERDOMAIN/type/id.jpg`。
-- 若对象 `poster` 不为空，返回 `R2DOMAIN/<poster字段值>`。
+- `poster` 的地址和条目列表使用相同规则。
 
 ### 失败响应（文本）
 
@@ -132,13 +131,13 @@ curl "https://your-worker.example.com/movie/1292052"
 
 ### 返回
 
-- 成功：图片二进制流（带 `etag` 和对象元数据）
+- 成功：图片二进制数据，包含图片的 `Content-Type`。R2 写入成功后包含 `ETag`。
 
 ### 失败响应（文本）
 
-- `ID not found`
-- `Error 522`
-- `Not found`
+- `404` 表示条目或封面不存在。
+- `502` 表示豆瓣请求失败或没有返回可用的图片。
+- `503` 表示无法读取封面缓存或数据库。
 
 ### 示例
 

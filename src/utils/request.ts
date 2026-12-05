@@ -25,7 +25,8 @@ const buildQuery = (params: QueryParams): URLSearchParams => {
 
 export async function dbRequest(
     url: string,
-    params: QueryParams = {}
+    params: QueryParams = {},
+    signal?: AbortSignal
 ): Promise<Response> {
     const requestParams = buildQuery({
         ...params,
@@ -34,5 +35,6 @@ export async function dbRequest(
 
     return fetch(`${url}?${requestParams.toString()}`, {
         headers,
+        signal,
     });
 }
